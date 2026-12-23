@@ -252,6 +252,11 @@ struct BlockParams {
     // (slices the attention output and the cache-out source). Offline: 0.
     int streaming_T_q_new = 0;
 
+    // How many of the new frames, counted from the first, enter the caches.
+    // 0 = all of them. Fewer when the chunk carries lookahead frames that the
+    // next chunk encodes again with their own lookahead.
+    int streaming_T_commit = 0;
+
     // Optional streaming KV cache (all four set together, or none):
     // persistent [d_model, T_cache] pre-projected keys/values. When set, K/V
     // are projected only for the new frames, the cache is prepended, and the

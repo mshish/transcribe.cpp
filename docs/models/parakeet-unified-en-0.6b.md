@@ -155,6 +155,18 @@ variable-stride algorithm — step 0 consumes `chunk + right` audio,
 steady-state consumes `chunk`, and the final step folds the trailing
 right slot plus the ragged tail into one `is_last` emit.
 
+The encoder does not run over the whole window. It encodes `[chunk | right]`
+and takes the left context from per-layer attention and convolution caches, as
+the cache-aware models do, so a chunk costs `C + R` frames instead of
+`L + C + R`. Left frames keep the state they had when they were the chunk, and
+each of them saw its own `L` frames of history then, where NeMo's loop encodes
+them again inside a window that starts at the first of them. The attention
+mask's chunk blocks start at the real chunk boundaries, not at the start of the
+window, and the last chunk stays on the frame grid of the earlier ones when the
+input ends off it. The two therefore agree closely but not bit for bit. `TRANSCRIBE_PARAKEET_NO_STREAM_CACHE`
+restores the full-window encoder, which is also what runs under
+`TRANSCRIBE_DUMP_DIR`.
+
 ### End of stream
 
 Finalize flushes retained right context even when the input ends exactly

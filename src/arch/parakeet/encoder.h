@@ -339,6 +339,14 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            compute_ctx
                                            // per-chunk speaker/background supervision
                                            // masks (ne=[1, T_q_new]) as graph inputs
                                            // for the layer-0 kernel injection.
-                                           bool                      spk_supervision = false);
+                                           bool                      spk_supervision = false,
+                                           // Chunks with lookahead (ChunkedLimitedWithRc):
+                                           // encode only the first `keep_frames` frames
+                                           // after the drop, and cache only the first
+                                           // `commit_frames` of those; the rest is right
+                                           // context that the next chunk encodes again.
+                                           // 0 = all.
+                                           int                       keep_frames     = 0,
+                                           int                       commit_frames   = 0);
 
 }  // namespace transcribe::parakeet

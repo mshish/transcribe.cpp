@@ -776,7 +776,9 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
                                            StreamingEncoderCacheIO & cache_io,
                                            ggml_type                 kv_type,
                                            const char *              backend_name,
-                                           bool                      spk_supervision) {
+                                           bool                      spk_supervision,
+                                           int                       keep_frames,
+                                           int                       commit_frames) {
     conf::ConvPolicy policy{};
     policy.direct_pw                  = conf::detect_direct_pw(backend_name);
     policy.direct_conv0_in_pre_encode = true;
@@ -802,10 +804,11 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
                 hp.enc_subsampling_factor);
         return eb;
     }
-    if (hp.enc_att_context_style != ParakeetHParams::AttContextStyle::ChunkedLimited) {
+    if (hp.enc_att_context_style != ParakeetHParams::AttContextStyle::ChunkedLimited &&
+        hp.enc_att_context_style != ParakeetHParams::AttContextStyle::ChunkedLimitedWithRc) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                "parakeet streaming encoder: requires "
-                "att_context_style=ChunkedLimited");
+                "parakeet streaming encoder: requires a chunked "
+                "att_context_style");
         return eb;
     }
 
@@ -841,16 +844,17 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
     // x ne = [d_model, T_pre_enc]. Slice off the first
     // drop_extra_pre_encoded frames (NeMo's mechanism to handle the
     // 8x-subsample overlap after the mel-history prepend).
-    if (drop_extra_pre_encoded > 0) {
-        const int64_t T_pre = x->ne[1];
-        if (drop_extra_pre_encoded >= T_pre) {
+    if (drop_extra_pre_encoded > 0 || keep_frames > 0) {
+        const int64_t T_pre  = x->ne[1];
+        const int64_t T_keep = keep_frames > 0 ? keep_frames : T_pre - drop_extra_pre_encoded;
+        if (T_keep <= 0 || drop_extra_pre_encoded + T_keep > T_pre) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
-                    "parakeet streaming encoder: drop_extra=%d >= "
-                    "T_pre_enc=%lld",
-                    drop_extra_pre_encoded, (long long) T_pre);
+                    "parakeet streaming encoder: drop_extra=%d, keep=%d "
+                    "out of range for T_pre_enc=%lld",
+                    drop_extra_pre_encoded, keep_frames, (long long) T_pre);
             return eb;
         }
-        x = ggml_view_2d(ctx, x, x->ne[0], T_pre - drop_extra_pre_encoded, x->nb[1], drop_extra_pre_encoded * x->nb[1]);
+        x = ggml_view_2d(ctx, x, x->ne[0], T_keep, x->nb[1], drop_extra_pre_encoded * x->nb[1]);
         x = ggml_cont(ctx, x);
     }
 
@@ -940,6 +944,7 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
                                      conf::BlockParams::ConvNormType::BatchNorm;
     bparams.streaming_graph    = eb.graph;
     bparams.streaming_T_q_new  = static_cast<int>(T_q_new);
+    bparams.streaming_T_commit = commit_frames;
 
     cache_io.channel_out.assign(n_layers, nullptr);
     cache_io.time_out.assign(n_layers, nullptr);

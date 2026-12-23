@@ -448,10 +448,9 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
     // which works regardless of whether T_now >= pad_left. The
     // earlier "tail of x" formulation broke at small chunk sizes
     // (R<13 in nemotron-streaming produces T_q_new < pad_left=8).
-    const bool symmetric_pad = (pad_left == pad_right);
+    const bool streaming     = (params.streaming_time_in != nullptr);
+    const bool symmetric_pad = (pad_left == pad_right) && !streaming;
     if (!symmetric_pad) {
-        const bool streaming = (params.streaming_time_in != nullptr);
-
         if (streaming) {
             if (pad_left > 0) {
                 // streaming_time_in has ne = [pad_left, d_model, 1, 1]
@@ -460,13 +459,16 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
             }
 
             // After the concat, x ne = [pad_left + T_now, d_model, 1, 1].
-            // Take the LAST pad_left frames as the next-chunk cache slot.
-            // pad_left always <= x->ne[0] here because the concat above
-            // contributes exactly pad_left frames of prev_cache.
+            // Take the pad_left frames that end at the last committed frame
+            // (the last frame unless the chunk carries lookahead) as the
+            // next-chunk cache slot. pad_left always <= x->ne[0] here because
+            // the concat above contributes exactly pad_left frames of
+            // prev_cache.
             if (params.streaming_time_out != nullptr && params.streaming_graph != nullptr) {
-                const int64_t T_padded = x->ne[0];
+                const int64_t T_commit =
+                    params.streaming_T_commit > 0 ? params.streaming_T_commit : x->ne[0] - pad_left;
                 ggml_tensor * tail = ggml_view_4d(ctx, x, pad_left, x->ne[1], x->ne[2], x->ne[3], x->nb[1], x->nb[2],
-                                                  x->nb[3], (T_padded - pad_left) * x->nb[0]);
+                                                  x->nb[3], T_commit * x->nb[0]);
                 ggml_tensor * cpy  = ggml_cpy(ctx, tail, params.streaming_time_out);
                 // Cache writes are SIDE outputs of the encoder graph:
                 // not reachable from `eb.out`, so the scheduler won't
@@ -1032,19 +1034,23 @@ ggml_tensor * build_conformer_block(ggml_context *        ctx,
         ggml_tensor * x_q_new = nullptr;
         ggml_tensor * x_norm  = layer_norm(ctx, x, b.norm_attn_w, b.norm_attn_b);
 
-        // Streaming cache rotation: new_cache = concat(prev[T_q_new:],
-        // fresh) for the common T_q_new < cache-size case, else the
-        // last cache-size rows of fresh. Shared by the channel cache
-        // and the KV cache (identical rolling-window semantics).
-        const auto emit_rotated_cache = [&](ggml_tensor * prev, ggml_tensor * fresh, ggml_tensor * out) {
+        // Streaming KV-cache rotation: new_cache = concat(prev[T_commit:],
+        // fresh[:T_commit]) for the common T_commit < cache-size case, else
+        // the last cache-size rows of the committed ones. T_commit is
+        // T_q_new unless the chunk carries lookahead frames.
+        const int64_t T_commit           = params.streaming_T_commit > 0 ? params.streaming_T_commit : T_q_new;
+        const auto    emit_rotated_cache = [&](ggml_tensor * prev, ggml_tensor * fresh, ggml_tensor * out) {
             const int64_t Tc        = prev->ne[1];
             ggml_tensor * new_cache = nullptr;
-            if (T_q_new < Tc) {
-                ggml_tensor * prev_tail = ggml_view_2d(ctx, prev, prev->ne[0], Tc - T_q_new, prev->nb[1],
-                                                       /*offset=*/T_q_new * prev->nb[1]);
-                new_cache               = ggml_concat(ctx, prev_tail, fresh, /*dim=*/1);
+            if (T_commit < Tc) {
+                ggml_tensor * prev_tail = ggml_view_2d(ctx, prev, prev->ne[0], Tc - T_commit, prev->nb[1],
+                                                       /*offset=*/T_commit * prev->nb[1]);
+                ggml_tensor * head      = T_commit == fresh->ne[1] ?
+                                              fresh :
+                                              ggml_view_2d(ctx, fresh, fresh->ne[0], T_commit, fresh->nb[1], 0);
+                new_cache               = ggml_concat(ctx, prev_tail, head, /*dim=*/1);
             } else {
-                new_cache = ggml_view_2d(ctx, fresh, fresh->ne[0], Tc, fresh->nb[1], (T_q_new - Tc) * fresh->nb[1]);
+                new_cache = ggml_view_2d(ctx, fresh, fresh->ne[0], Tc, fresh->nb[1], (T_commit - Tc) * fresh->nb[1]);
             }
             ggml_tensor * cpy = ggml_cpy(ctx, new_cache, out);
             ggml_build_forward_expand(params.streaming_graph, cpy);

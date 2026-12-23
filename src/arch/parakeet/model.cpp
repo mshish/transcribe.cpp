@@ -389,16 +389,30 @@ constexpr const char k_default_variant[] = "tdt-0.6b-v2";
 // ParakeetStreamingCaches in parakeet.h). The tensors live in their own
 // ggml_context + backend buffer on the primary backend (freed in the
 // dtor). Idempotent; zero_streaming_caches clears contents separately.
-transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm) {
+transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm, int left_frames) {
+    const auto & hp      = pm->hparams;
+    const int    n_layer = static_cast<int>(pm->weights.blocks.size());
+    const int    d_model = hp.enc_d_model;
+    const int    T_cache = left_frames >= 0 ? left_frames : hp.enc_att_context_left;
     if (pc->stream_caches.initialized) {
-        return TRANSCRIBE_OK;
+        if (pc->stream_caches.last_channel[0]->ne[1] == T_cache) {
+            return TRANSCRIBE_OK;
+        }
+        // The steady-state graph points into the old cache tensors.
+        pc->stream_graph.reset();
+        safe_buffer_free(pc->stream_caches.buffer);
+        ggml_free(pc->stream_caches.ctx);
+        pc->stream_caches.buffer       = nullptr;
+        pc->stream_caches.ctx          = nullptr;
+        pc->stream_caches.initialized  = false;
+        // The rel-pos memo is keyed on its length only, which two left
+        // contexts can share while their offsets differ.
+        pc->stream_caches.pos_proj_len = -1;
     }
 
-    const auto & hp        = pm->hparams;
-    const int    n_layer   = static_cast<int>(pm->weights.blocks.size());
-    const int    d_model   = hp.enc_d_model;
-    const int    T_cache   = hp.enc_att_context_left;
-    const int    k_minus_1 = hp.enc_conv_context_left >= 0 ? hp.enc_conv_context_left : (hp.enc_conv_kernel - 1);
+    // Left padding of the depthwise conv; unset means centred, as conv_module
+    // reads it.
+    const int k_minus_1 = hp.enc_conv_context_left >= 0 ? hp.enc_conv_context_left : (hp.enc_conv_kernel - 1) / 2;
 
     if (n_layer <= 0 || d_model <= 0 || T_cache <= 0 || k_minus_1 <= 0) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
@@ -2476,6 +2490,29 @@ void fill_streaming_chunked_mask(ggml_tensor * mask_in,
     ggml_backend_tensor_set(mask_in, mask_buf.data(), 0, mask_buf.size() * sizeof(float));
 }
 
+// Attention mask for a chunk with right context, ne=[left + keep, keep]. Frame
+// indices count from the start of the chunk; keys [-left, 0) are the caches.
+// The chunk boundaries sit where the stream's chunks do: a query in chunk c
+// sees `left` frames before c, c itself and `right` frames after it, as in
+// compute_chunked_limited_with_rc_mask. Keys never written yet are masked.
+void fill_streaming_lookahead_mask(ggml_tensor * mask_in, const LookaheadChunk & g, int channel_len) {
+    const int T_kv = static_cast<int>(mask_in->ne[0]);
+    const int T_q  = static_cast<int>(mask_in->ne[1]);
+
+    std::vector<float> mask_buf(static_cast<size_t>(T_q) * static_cast<size_t>(T_kv));
+    for (int q = 0; q < T_q; ++q) {
+        const int first = (q / g.chunk) * g.chunk;
+        const int k_min = std::max(first - g.left, -channel_len);
+        const int k_max = first + g.chunk + g.right;  // exclusive
+        float *   row   = mask_buf.data() + static_cast<size_t>(q) * T_kv;
+        for (int i = 0; i < T_kv; ++i) {
+            const int k = i - g.left;
+            row[i]      = (k >= k_min && k < k_max) ? 0.0f : -std::numeric_limits<float>::infinity();
+        }
+    }
+    ggml_backend_tensor_set(mask_in, mask_buf.data(), 0, mask_buf.size() * sizeof(float));
+}
+
 // Rebuild the per-layer rel-pos projection cache for `pos_len` (see
 // ParakeetStreamingCaches::pos_proj). Runs a one-off graph (n_layers
 // mul_mats + layout massaging) through the session scheduler, reading
@@ -2701,15 +2738,16 @@ void compute_local_window_mask(float * out_buf, int T, int T_alloc, int chunk_si
 // + decoder state. External linkage: the multitalker streaming pass in
 // multitalker.cpp drives this per active speaker with swapped-in
 // per-speaker cache/decoder state.
-transcribe_status emit_streaming_chunk(ParakeetSession * pc,
-                                       ParakeetModel *   pm,
-                                       const float *     mel_chunk_data,
-                                       int               n_mel_chunk_frames,
-                                       int               drop_extra_pre_encoded,
-                                       int               mel_frames_advance,
-                                       const float *     mt_spk,
-                                       const float *     mt_bg,
-                                       int               mt_mask_len) {
+transcribe_status emit_streaming_chunk(ParakeetSession *      pc,
+                                       ParakeetModel *        pm,
+                                       const float *          mel_chunk_data,
+                                       int                    n_mel_chunk_frames,
+                                       int                    drop_extra_pre_encoded,
+                                       int                    mel_frames_advance,
+                                       const float *          mt_spk,
+                                       const float *          mt_bg,
+                                       int                    mt_mask_len,
+                                       const LookaheadChunk * lookahead) {
     const auto & hp       = pm->hparams;
     const int    n_layers = static_cast<int>(pm->weights.blocks.size());
 
@@ -2767,14 +2805,16 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     cache_io.pos_proj_len = pc->stream_caches.pos_proj_len;
 
     const bool mt_supervised = (mt_spk != nullptr && mt_bg != nullptr);
+    const int  keep_frames   = lookahead != nullptr ? lookahead->keep : 0;
+    const int  commit_frames = lookahead != nullptr ? lookahead->commit : 0;
 
     auto &     graph_cache = pc->stream_graph;
-    const bool reuse_graph = !dump_on && graph_cache.ready && pc->compute_ctx != nullptr && pc->sched != nullptr &&
-                             graph_cache.n_mel_chunk_frames == n_mel_chunk_frames &&
-                             graph_cache.drop_extra_pre_encoded == drop_extra_pre_encoded &&
-                             graph_cache.pos_proj_len == cache_io.pos_proj_len &&
-                             graph_cache.kv_type == static_cast<int>(resolved_kv) &&
-                             graph_cache.spk_supervision == mt_supervised;
+    const bool reuse_graph =
+        !dump_on && graph_cache.ready && pc->compute_ctx != nullptr && pc->sched != nullptr &&
+        graph_cache.n_mel_chunk_frames == n_mel_chunk_frames &&
+        graph_cache.drop_extra_pre_encoded == drop_extra_pre_encoded && graph_cache.keep_frames == keep_frames &&
+        graph_cache.commit_frames == commit_frames && graph_cache.pos_proj_len == cache_io.pos_proj_len &&
+        graph_cache.kv_type == static_cast<int>(resolved_kv) && graph_cache.spk_supervision == mt_supervised;
 
     EncoderBuild eb;
     if (reuse_graph) {
@@ -2808,7 +2848,7 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
 
         eb = build_encoder_graph_streaming(pc->compute_ctx, pm->weights, hp, n_mel_chunk_frames, drop_extra_pre_encoded,
                                            cache_io, resolved_kv, pm->backend.c_str(),
-                                           /*spk_supervision=*/mt_supervised);
+                                           /*spk_supervision=*/mt_supervised, keep_frames, commit_frames);
         if (eb.out == nullptr || eb.graph == nullptr) {
             return TRANSCRIBE_ERR_GGUF;
         }
@@ -2846,6 +2886,8 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
             graph_cache.v_out                  = cache_io.v_out;
             graph_cache.n_mel_chunk_frames     = n_mel_chunk_frames;
             graph_cache.drop_extra_pre_encoded = drop_extra_pre_encoded;
+            graph_cache.keep_frames            = keep_frames;
+            graph_cache.commit_frames          = commit_frames;
             graph_cache.pos_proj_len           = cache_io.pos_proj_len;
             graph_cache.kv_type                = static_cast<int>(resolved_kv);
             graph_cache.spk_supervision        = mt_supervised;
@@ -2860,8 +2902,10 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
         static_cast<size_t>(n_mel_chunk_frames) * static_cast<size_t>(hp.fe_num_mels) * sizeof(float));
 
     const int T_virtual = static_cast<int>(eb.chunked_mask_in->ne[0]);
-    const int T_cache   = hp.enc_att_context_left;
+    const int T_cache   = lookahead != nullptr ? lookahead->left : hp.enc_att_context_left;
     const int T_q_new   = T_virtual - T_cache;
+    // Frames that are final: decoded now and cached as left context.
+    const int T_commit  = lookahead != nullptr ? commit_frames : T_q_new;
 
     // Multitalker per-chunk supervision upload (kernel mode). Values
     // cover this chunk's new encoder frames; pad with the mask defaults
@@ -2891,8 +2935,12 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     // The band uses the (left, right) RESOLVED for this stream, not the
     // model-default hparams (correct by construction even if a future
     // variant's menu breaks today's coincidence).
-    fill_streaming_chunked_mask(eb.chunked_mask_in, T_virtual, T_cache, pc->stream_caches.channel_len,
-                                pc->stream_caches.att_context_left, pc->stream_caches.att_context_right);
+    if (lookahead != nullptr) {
+        fill_streaming_lookahead_mask(eb.chunked_mask_in, *lookahead, pc->stream_caches.channel_len);
+    } else {
+        fill_streaming_chunked_mask(eb.chunked_mask_in, T_virtual, T_cache, pc->stream_caches.channel_len,
+                                    pc->stream_caches.att_context_left, pc->stream_caches.att_context_right);
+    }
 
     // Prompt one-hot upload (multilingual variants only). Same shape as
     // the offline path; the language hint lives in pc->stream_run_params.
@@ -2922,11 +2970,13 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     // Thread count (same recipe as offline run()).
     transcribe::configure_sched_n_threads(pc->sched, pc->n_threads);
 
+    const int64_t t_enc_start = ggml_time_us();
     if (const ggml_status gs = ggml_backend_sched_graph_compute(pc->sched, eb.graph); gs != GGML_STATUS_SUCCESS) {
         graph_cache.reset();
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet stream: graph_compute failed (%d)", static_cast<int>(gs));
         return TRANSCRIBE_ERR_BACKEND;
     }
+    pc->t_encode_us += ggml_time_us() - t_enc_start;
 
     // Read encoder output back to host.
     const int d_enc = static_cast<int>(eb.out->ne[0]);
@@ -2985,13 +3035,16 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
         }
         ggml_backend_tensor_copy(tm, pc->stream_caches.last_time[i]);
     }
-    pc->stream_caches.channel_len = std::min(T_cache, pc->stream_caches.channel_len + T_q_new);
+    pc->stream_caches.channel_len = std::min(T_cache, pc->stream_caches.channel_len + T_commit);
 
     // Refill the rel-pos projection memo on geometry change. Must come
     // after the cache rotation: ensure_pos_proj_cache resets the
     // scheduler, releasing this chunk's compute buffers (cache_out lives
     // there). A failure only loses the memoization, so it logs and degrades.
-    if (eb.pos_emb_in != nullptr) {
+    // Only the steady-state geometry is worth memoizing for a lookahead
+    // stream: its last chunk has a length of its own.
+    const bool steady = lookahead == nullptr || lookahead->keep == lookahead->chunk + lookahead->right;
+    if (eb.pos_emb_in != nullptr && steady) {
         const int pos_len_cur = static_cast<int>(eb.pos_emb_in->ne[1]);
         if (pos_len_cur != pc->stream_caches.pos_proj_len) {
             if (const transcribe_status st = ensure_pos_proj_cache(pc, pm, pos_len_cur); st != TRANSCRIBE_OK) {
@@ -3013,15 +3066,18 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     pc->stream_caches.chunk_step += 1;
 
     // Run streaming RNN-T decoder on the new encoder frames.
+    const int64_t t_dec_start = ggml_time_us();
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
-            pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.lstm_state,
+            pm->host_decoder, pc->enc_host.data(), T_commit, d_enc, pc->stream_dec_state.lstm_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
             pc->raw_tokens);
         st != TRANSCRIBE_OK) {
         return st;
     }
 
-    pc->stream_dec_state.frame_offset += T_q_new;
+    pc->t_decode_us += ggml_time_us() - t_dec_start;
+
+    pc->stream_dec_state.frame_offset += T_commit;
     // Cursor advances by mel_frames_advance (NeMo's shift_size),
     // INDEPENDENT of the fed chunk (which may include a cache prepend).
     pc->stream_caches.mel_frames_consumed += mel_frames_advance;
@@ -3144,6 +3200,14 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     // ----- Update buffer ContextSize (mirrors NeMo's add_frames_get_removed_) -----
     buf_ctx_add_frames(pc, num_new_samples, is_last_chunk);
     pc->buf_ctx_chunk += eos_pad_samples;
+    if (pc->buf_cached) {
+        // A ragged tail trims the left context off the frame grid. The caches
+        // are on the grid the earlier chunks were encoded on, so stay there.
+        const int64_t off_grid = pc->buf_ctx_left % samples_per_frame;
+        if (off_grid != 0) {
+            pc->buf_ctx_left += samples_per_frame - off_grid;
+        }
+    }
 
     // ----- Build the [left | chunk | right] PCM window from absolute coords -----
     const int64_t end_abs     = pc->buf_next_audio_read + num_new_samples + eos_pad_samples;
@@ -3189,6 +3253,41 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
         return mst;
     }
     pc->t_mel_us += ggml_time_us() - t_mel_start;
+
+    // ----- Cached left context -----
+    // Encode [chunk | right] only, against the attention and convolution state
+    // the left frames had when they were the chunk themselves. The mel above
+    // still spans the whole window, because it is normalized over the window.
+    if (pc->buf_cached) {
+        const int left_frames = static_cast<int>(pc->buf_ctx_left / samples_per_frame);
+        const int new_frames  = static_cast<int>((total_now + samples_per_frame - 1) / samples_per_frame) - left_frames;
+        // One frame of history covers the subsampler's receptive field; its
+        // own output is dropped.
+        const int history     = left_frames > 0 ? 1 : 0;
+        const int mel_first   = (left_frames - history) * hp.enc_subsampling_factor;
+        const int mel_take    = mel_n_frames - mel_first;
+
+        LookaheadChunk g;
+        g.left   = pc->buf_left_frames;
+        g.chunk  = pc->buf_chunk_frames;
+        g.right  = pc->buf_right_frames;
+        g.keep   = new_frames;
+        g.commit = is_last_chunk ? new_frames : pc->buf_chunk_frames;
+        std::vector<float> mel_chunk(static_cast<size_t>(mel_n_mels) * static_cast<size_t>(mel_take));
+        for (int m = 0; m < mel_n_mels; ++m) {
+            const float * row = pc->mel_buf.data() + static_cast<size_t>(m) * mel_n_frames + mel_first;
+            std::copy(row, row + mel_take, mel_chunk.data() + static_cast<size_t>(m) * mel_take);
+        }
+        if (const transcribe_status st = emit_streaming_chunk(pc, pm, mel_chunk.data(), mel_take, history,
+                                                              /*mel_frames_advance=*/0, nullptr, nullptr, 0, &g);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        pc->buf_next_audio_read += num_new_samples;
+        pc->buf_chunk_step += 1;
+        pc->buf_initialized = true;
+        return TRANSCRIBE_OK;
+    }
 
     // ----- Reset per-chunk compute state -----
     if (pc->compute_ctx != nullptr) {
@@ -3539,8 +3638,8 @@ transcribe_status resolve_buffered_stream_geom(const ParakeetModel *            
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    // Every chunk re-encodes the whole [left | chunk | right] window with
-    // full attention, so one window is capped at the offline full-attention
+    // Every chunk attends over the whole [left | chunk | right] window, so one
+    // window is capped at the offline full-attention
     // limit (kOfflineFullAttentionMaxSeconds). int64 throughout: the
     // relaxed tuple takes caller-sized fields.
     const int64_t samples_per_frame =
@@ -3724,10 +3823,10 @@ transcribe_status stream_begin(transcribe_session *             session,
 
     // -------- Buffered streaming path (parakeet-unified-en-0.6b) --------
     //
-    // chunked_limited_with_rc with a 3-tuple training menu. Re-runs the
-    // offline encoder on a sliding [left | chunk | right] PCM window per
-    // chunk (no per-layer cache); the only new state is the runtime
-    // (L, C, R) geometry and the LSTM carry.
+    // chunked_limited_with_rc with a 3-tuple training menu. Each chunk's mel
+    // spans the sliding [left | chunk | right] PCM window, but the encoder
+    // runs on [chunk | right] only: the left context comes from the same
+    // per-layer caches the cache-aware path uses.
     if (is_chunked_with_rc) {
         // Resolve (L, C, R) in encoder frames (defense in depth; also
         // produces the parsed values we configure state from).
@@ -3756,6 +3855,16 @@ transcribe_status stream_begin(transcribe_session *             session,
         pc->buf_initialized     = false;
         pc->buf_chunk_step      = 0;
         pc->buf_active          = true;
+        // Under the dump harness, encode the full window: that is the graph
+        // NeMo's dumps are compared with.
+        pc->buf_cached          = L_frames > 0 && !transcribe::debug::enabled() &&
+                                  !transcribe::env::flag("TRANSCRIBE_PARAKEET_NO_STREAM_CACHE");
+        if (pc->buf_cached) {
+            if (const transcribe_status st = init_streaming_caches(pc, pm, L_frames); st != TRANSCRIBE_OK) {
+                return st;
+            }
+            zero_streaming_caches(pc);
+        }
 
         pc->stream_pcm_buffer.clear();
         pc->raw_tokens.clear();
@@ -4009,12 +4118,10 @@ transcribe_status stream_feed(transcribe_session *       session,
         pc->stream_caches.is_first_chunk = false;
         (void) pre_encode_cache_size;
 
-        const int64_t t_enc_start = ggml_time_us();
         if (const transcribe_status st = emit_streaming_chunk(pc, pm, chunk.data(), mel_fed, drop_extra, chunk_advance);
             st != TRANSCRIBE_OK) {
             return st;
         }
-        pc->t_encode_us += ggml_time_us() - t_enc_start;
     }
 
     // Rebuild the partial transcript from committed tokens.

@@ -297,6 +297,8 @@ struct ParakeetStreamingGraph {
 
     int  n_mel_chunk_frames     = -1;
     int  drop_extra_pre_encoded = -1;
+    int  keep_frames            = -1;
+    int  commit_frames          = -1;
     int  pos_proj_len           = -1;
     int  kv_type                = -1;
     bool spk_supervision        = false;
@@ -313,6 +315,8 @@ struct ParakeetStreamingGraph {
         out                    = nullptr;
         n_mel_chunk_frames     = -1;
         drop_extra_pre_encoded = -1;
+        keep_frames            = -1;
+        commit_frames          = -1;
         pos_proj_len           = -1;
         kv_type                = -1;
         spk_supervision        = false;
@@ -377,7 +381,8 @@ struct ParakeetSession final : public transcribe_session {
     // of new audio; subsequent feeds consume samples_chunk. Finalize folds
     // retained right context into the decoded chunk and appends right-context
     // silence without advancing the real-audio cursor. The RNN-T state rides
-    // on stream_dec_state (same predictor/joint path, no per-layer encoder cache).
+    // on stream_dec_state (same predictor/joint path), and the encoder state of the
+    // left context on stream_caches (see buf_cached).
     int32_t buf_left_frames     = 0;  // L (expected)
     int32_t buf_chunk_frames    = 0;  // C
     int32_t buf_right_frames    = 0;  // R
@@ -400,6 +405,9 @@ struct ParakeetSession final : public transcribe_session {
     // per-chunk dump file naming.
     int32_t buf_chunk_step      = 0;
     bool    buf_active          = false;
+    // Encode only [chunk | right] each step, reusing stream_caches for the left
+    // context, instead of the whole window.
+    bool    buf_cached          = false;
 
     ParakeetSession() = default;
     ~ParakeetSession() override;
@@ -452,17 +460,31 @@ transcribe_status build_result_from_raw_tokens(ParakeetSession *             pc,
 // Streaming primitives (defined in model.cpp) shared with the
 // multitalker streaming pass, which drives one cache/decoder-state
 // instance per speaker by swapping it into pc around each call.
-transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm);
+// left_frames: attention cache length; -1 = the model's att_context_left. An
+// existing cache of another length is replaced.
+transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm, int left_frames = -1);
+
+// Geometry of a chunk that carries right context (ChunkedLimitedWithRc). The
+// chunk's encoder frames are [chunk | right]; the attention caches hold `left`.
+struct LookaheadChunk {
+    int left   = 0;
+    int chunk  = 0;
+    int right  = 0;
+    int keep   = 0;  // encoder frames to encode, after the pre-encode drop
+    int commit = 0;  // of those, how many are decoded and cached
+};
+
 void              reset_streaming_decoder_state(ParakeetSession * pc, const ParakeetModel * pm);
-transcribe_status emit_streaming_chunk(ParakeetSession * pc,
-                                       ParakeetModel *   pm,
-                                       const float *     mel_chunk_data,
-                                       int               n_mel_chunk_frames,
-                                       int               drop_extra_pre_encoded,
-                                       int               mel_frames_advance,
-                                       const float *     mt_spk      = nullptr,
-                                       const float *     mt_bg       = nullptr,
-                                       int               mt_mask_len = 0);
+transcribe_status emit_streaming_chunk(ParakeetSession *      pc,
+                                       ParakeetModel *        pm,
+                                       const float *          mel_chunk_data,
+                                       int                    n_mel_chunk_frames,
+                                       int                    drop_extra_pre_encoded,
+                                       int                    mel_frames_advance,
+                                       const float *          mt_spk      = nullptr,
+                                       const float *          mt_bg       = nullptr,
+                                       int                    mt_mask_len = 0,
+                                       const LookaheadChunk * lookahead   = nullptr);
 
 // Multitalker offline run (diarize=ON on a bundle model): embedded
 // sortformer streaming forward -> active-speaker selection -> one decode

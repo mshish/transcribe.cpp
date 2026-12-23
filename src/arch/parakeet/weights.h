@@ -60,7 +60,7 @@ constexpr int kLongformAttContext = 256;
 // parse_full_attention_max_seconds in model.cpp;
 // TRANSCRIBE_PARAKEET_FULL_ATTENTION_MAX_S overrides it per run). It also
 // caps one buffered-streaming window (left + chunk + right), which every
-// chunk re-encodes with full attention.
+// chunk attends over.
 constexpr double kOfflineFullAttentionMaxSeconds = 120.0;
 
 struct ParakeetHParams {

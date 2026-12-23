@@ -7,6 +7,11 @@
 //      same batch runs batched; both equal serial runs.
 //   2. Relaxed buffered (L, C, R): an off-menu tuple (70, 3, 5) streams jfk
 //      and commits audio before finalize.
+//   3. Cached left context: at the default geometry, streaming against the
+//      encoder caches gives the words the full-window encoder gives
+//      (TRANSCRIBE_PARAKEET_NO_STREAM_CACHE), also after the session streamed
+//      with another left context, for a clip shorter than one chunk and for one
+//      that ends exactly on a chunk boundary.
 //
 // Gated on TRANSCRIBE_PARAKEET_UNIFIED_GGUF (nemotron-labs-unified-asr-0.6b or
 // parakeet-unified-en-0.6b); exits 77 when unset.
@@ -19,6 +24,8 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +119,79 @@ void check_off_menu_stream(transcribe_session * ctx, const std::vector<float> & 
     CHECK(t != nullptr && std::string(t).find("country") != std::string::npos);
 }
 
+// Stream `pcm` at (left, chunk, right) encoder frames and return the text in
+// lower case with punctuation dropped: the two encoder paths see different
+// amounts of context, which can move a comma.
+std::string stream_words(transcribe_session * ctx, const std::vector<float> & pcm, int left, int chunk, int right) {
+    transcribe_run_params rp;
+    transcribe_run_params_init(&rp);
+    rp.language = "en";
+    transcribe_parakeet_buffered_stream_ext ext;
+    transcribe_parakeet_buffered_stream_ext_init(&ext);
+    ext.left_ms  = left * 80;
+    ext.chunk_ms = chunk * 80;
+    ext.right_ms = right * 80;
+    transcribe_stream_params sp;
+    transcribe_stream_params_init(&sp);
+    sp.family = &ext.ext;
+    CHECK(transcribe_stream_begin(ctx, &rp, &sp) == TRANSCRIBE_OK);
+    transcribe_stream_update update;
+    for (size_t pos = 0; pos < pcm.size();) {
+        const size_t take = std::min<size_t>(8000, pcm.size() - pos);
+        transcribe_stream_update_init(&update);
+        CHECK(transcribe_stream_feed(ctx, pcm.data() + pos, static_cast<int>(take), &update) == TRANSCRIBE_OK);
+        pos += take;
+    }
+    transcribe_stream_update_init(&update);
+    CHECK(transcribe_stream_finalize(ctx, &update) == TRANSCRIBE_OK);
+
+    std::string  words;
+    const char * t = transcribe_full_text(ctx);
+    for (; t != nullptr && *t != '\0'; ++t) {
+        const unsigned char c = static_cast<unsigned char>(*t);
+        if (std::isalnum(c) || c == ' ' || c == '\'') {
+            words.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    return words;
+}
+
+void check_cached_left_context(transcribe_session * ctx, const std::vector<float> & jfk) {
+    // Streaming with another left context in between changes nothing. Both
+    // tuples have the same rel-pos table length, L + 2 * (C + R) - 1.
+    const std::string other_left = stream_words(ctx, jfk, 20, 26, 25);
+    CHECK(other_left.find("country") != std::string::npos);
+    stream_words(ctx, jfk, 70, 13, 13);
+    CHECK(stream_words(ctx, jfk, 20, 26, 25) == other_left);
+
+    const char *       env   = "TRANSCRIBE_PARAKEET_NO_STREAM_CACHE";
+    constexpr size_t   frame = 1280;  // samples per encoder frame
+    std::vector<float> exact(jfk.begin(), jfk.begin() + static_cast<ptrdiff_t>(frame * (13 + 13 + 5 * 13)));
+    std::vector<float> clip(jfk.begin(), jfk.begin() + static_cast<ptrdiff_t>(frame * 12));
+
+    const std::vector<float> * inputs[] = { &jfk, &exact, &clip };
+    for (const auto * pcm : inputs) {
+        transcribe::test::set_env(env, "1");
+        const std::string full = stream_words(ctx, *pcm, 70, 13, 13);
+        transcribe::test::set_env(env, nullptr);
+        const std::string cached = stream_words(ctx, *pcm, 70, 13, 13);
+        // A shorter left context replaces the caches; coming back must not
+        // depend on what was streamed in between.
+        stream_words(ctx, *pcm, 20, 7, 7);
+        const std::string again = stream_words(ctx, *pcm, 70, 13, 13);
+        CHECK(cached == again);
+        if (full != cached) {
+            std::fprintf(stderr, "FAIL: %zu samples: full \"%s\" != cached \"%s\"\n", pcm->size(), full.c_str(),
+                         cached.c_str());
+            ++g_failures;
+        }
+    }
+    CHECK(stream_words(ctx, jfk, 70, 13, 13).find("country") != std::string::npos);
+    // No left context (nothing to cache) and no right context both still run.
+    CHECK(!stream_words(ctx, jfk, 0, 13, 13).empty());
+    CHECK(stream_words(ctx, jfk, 70, 7, 0).find("country") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -148,6 +228,7 @@ int main() {
     check_batch_equals_serial(ctx, clips, "0");
     check_batch_equals_serial(ctx, clips, nullptr);
     check_off_menu_stream(ctx, jfk);
+    check_cached_left_context(ctx, jfk);
 
     transcribe_session_free(ctx);
     transcribe_model_free(model);
