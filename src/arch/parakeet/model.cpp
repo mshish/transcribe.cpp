@@ -3218,7 +3218,7 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     std::vector<float> window_pcm(static_cast<size_t>(total_now), 0.0f);
     const int64_t      buf_size = static_cast<int64_t>(pc->stream_pcm_buffer.size());
     for (int64_t i = 0; i < total_now; ++i) {
-        const int64_t src = start_abs + i;
+        const int64_t src = start_abs + i - pc->buf_pcm_start;
         if (src >= 0 && src < buf_size) {
             window_pcm[static_cast<size_t>(i)] = pc->stream_pcm_buffer[static_cast<size_t>(src)];
         }
@@ -3849,6 +3849,7 @@ transcribe_status stream_begin(transcribe_session *             session,
         pc->buf_samples_chunk   = static_cast<int64_t>(C_frames) * samples_per_frame;
         pc->buf_samples_right   = static_cast<int64_t>(R_frames) * samples_per_frame;
         pc->buf_next_audio_read = 0;
+        pc->buf_pcm_start       = 0;
         pc->buf_ctx_left        = 0;
         pc->buf_ctx_chunk       = 0;
         pc->buf_ctx_right       = 0;
@@ -3990,7 +3991,7 @@ transcribe_status stream_feed(transcribe_session *       session,
                                                            static_cast<int64_t>(pc->buf_samples_chunk) +
                                                                static_cast<int64_t>(pc->buf_samples_right);
             const int64_t need_end = pc->buf_next_audio_read + num_new;
-            if (need_end > static_cast<int64_t>(pc->stream_pcm_buffer.size())) {
+            if (need_end > pc->buf_pcm_start + static_cast<int64_t>(pc->stream_pcm_buffer.size())) {
                 break;
             }
             if (const transcribe_status st = emit_buffered_chunk(pc, pm, num_new, /*is_last_chunk=*/false);
@@ -3998,6 +3999,18 @@ transcribe_status stream_feed(transcribe_session *       session,
                 return st;
             }
             emitted = true;
+        }
+        if (emitted) {
+            // No later window starts before this: each spans at most
+            // left + chunk + right samples and ends at or after the read cursor.
+            const int64_t keep_from =
+                pc->buf_next_audio_read - (pc->buf_samples_left + pc->buf_samples_chunk + pc->buf_samples_right);
+            const int64_t drop = keep_from - pc->buf_pcm_start;
+            if (drop > 0) {
+                pc->stream_pcm_buffer.erase(pc->stream_pcm_buffer.begin(),
+                                            pc->stream_pcm_buffer.begin() + static_cast<ptrdiff_t>(drop));
+                pc->buf_pcm_start += drop;
+            }
         }
         const bool tokens_changed = static_cast<int>(pc->raw_tokens.size()) != prev_n_tokens;
         if (tokens_changed) {
@@ -4191,7 +4204,7 @@ transcribe_status stream_finalize(transcribe_session * session, transcribe_strea
     // EOS, then append R frames of silence so the final speech frames keep
     // their trained lookahead. Synthetic samples are not counted as input.
     if (pc->buf_active) {
-        const int64_t total = static_cast<int64_t>(pc->stream_pcm_buffer.size());
+        const int64_t total = pc->buf_pcm_start + static_cast<int64_t>(pc->stream_pcm_buffer.size());
         // An exact C+R+k*C input leaves right context retained at EOS.
         if (pc->buf_next_audio_read < total || pc->buf_ctx_right > 0) {
             if (pc->poll_abort()) {
