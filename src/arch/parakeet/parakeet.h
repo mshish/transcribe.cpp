@@ -384,10 +384,14 @@ struct ParakeetSession final : public transcribe_session {
     int64_t buf_samples_left    = 0;  // L * encoder_frame2audio_samples
     int64_t buf_samples_chunk   = 0;
     int64_t buf_samples_right   = 0;
-    // Next sample index in stream_pcm_buffer to feed (= NeMo's
-    // `left_sample` at the start of the next step). 0 at stream_begin;
-    // advances by num_new_samples after each emit.
+    // Next absolute sample index to feed (= NeMo's `left_sample` at the
+    // start of the next step). 0 at stream_begin; advances by
+    // num_new_samples after each emit.
     int64_t buf_next_audio_read = 0;
+    // Absolute sample index of stream_pcm_buffer[0]. Samples that no later
+    // window can reach are dropped, so the buffer does not grow with the
+    // length of the stream.
+    int64_t buf_pcm_start       = 0;
     // Buffer's internal ContextSize. (0,0,0) at stream_begin; ramps up
     // as audio arrives until it saturates at (samples_left, chunk, right).
     int64_t buf_ctx_left        = 0;
